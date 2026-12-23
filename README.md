@@ -224,5 +224,3 @@ Set-ExecutionPolicy Bypass -Scope Process
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-Made with AI help.
