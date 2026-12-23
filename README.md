@@ -117,7 +117,11 @@ Edge removal: uninstalls via `winget`, falls back to Edge's own `setup.exe --uni
 
 **Always installed:** 7-Zip, SumatraPDF, Notepad++.
 
-Handles Windows S Mode detection and `winget` availability automatically.
+Handles Windows S Mode detection and `winget` availability automatically. On a fresh Windows 11, `winget` often fails
+until its sources are set up, so the script resets and updates them first and retries a failed install once. If
+`winget` still fails, Chrome, Firefox and LibreOffice fall back to a direct download from the vendor over HTTPS
+(`dl.google.com`, `download.mozilla.org`, `download.documentfoundation.org`), and the installer runs only if Windows
+confirms it is validly signed by that vendor.
 
 ### [7] System Health Check
 Essential for used/refurbished laptops:

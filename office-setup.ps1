@@ -482,9 +482,9 @@ function Invoke-Performance {
 
     # Cleanup
     Log ""
-    Remove-Item "$env:TEMP\*" -Recurse -Force -EA 0
-    Remove-Item "C:\Windows\Temp\*" -Recurse -Force -EA 0
-    Remove-Item "C:\Windows\Prefetch\*" -Force -EA 0
+    Remove-Item "$env:TEMP\*" -Recurse -Force -Confirm:$false -EA 0
+    Remove-Item "C:\Windows\Temp\*" -Recurse -Force -Confirm:$false -EA 0
+    Remove-Item "C:\Windows\Prefetch\*" -Recurse -Force -Confirm:$false -EA 0
     Log "  [-] Temp / Prefetch cleaned"
 
     Stop-Service wuauserv -Force -EA 0
@@ -597,11 +597,128 @@ function Remove-EdgeBrowser {
     Log "  [!] Could not fully remove Edge (may need manual removal)" "Yellow"
 }
 
+function Initialize-Winget {
+    # Ensure winget is installed
+    $hasWinget = Get-Command winget -EA 0
+    if (-not $hasWinget) {
+        Log "  winget not found, installing..."
+        Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -EA 0
+        Start-Sleep 8
+        $hasWinget = Get-Command winget -EA 0
+    }
+    if (-not $hasWinget) { return $false }
+
+    # Reset and update sources (fixes "failed" on fresh Windows 11)
+    Log "  Initializing winget sources..."
+    $null = winget source reset --force 2>&1
+    $null = winget source update 2>&1
+    Start-Sleep 3
+    return $true
+}
+
 function Install-WingetPackage([string]$Id, [string]$Name) {
     $null = winget install --id $Id --accept-source-agreements --accept-package-agreements --silent 2>&1
     if ($LASTEXITCODE -eq 0) {
         Log "  [+] $Name" "Green"; $script:Counters.Installed++
         return $true
+    }
+    # Retry once (winget can fail on first try after source reset)
+    Start-Sleep 2
+    $null = winget install --id $Id --accept-source-agreements --accept-package-agreements --silent 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Log "  [+] $Name" "Green"; $script:Counters.Installed++
+        return $true
+    }
+    return $false
+}
+
+function Get-VerifiedInstaller([string]$Url, [string]$OutFile, [string]$Signer) {
+    # Downloads an installer over HTTPS and keeps it only if Windows says it is validly signed by $Signer.
+    # Anything else (a broken download, an HTML page, another signer) is deleted and never run.
+    if ($Url -notmatch '^https://') { Log "  [!] Refused a non-HTTPS download: $Url" "Yellow"; return $false }
+    $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'   # the progress bar slows PS 5.1 downloads a lot
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -EA Stop
+    } catch {
+        Log "  [!] Download failed: $($_.Exception.Message)" "Yellow"
+        Remove-Item $OutFile -Force -EA 0
+        return $false
+    } finally { $ProgressPreference = $oldProgress }
+    $sig = Get-AuthenticodeSignature $OutFile
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch [regex]::Escape($Signer)) {
+        Log "  [!] Not installed: the download is not validly signed by $Signer" "Yellow"
+        Remove-Item $OutFile -Force -EA 0
+        return $false
+    }
+    return $true
+}
+
+function Install-ChromeDirect {
+    # Direct download fallback when winget fails
+    Log "  Downloading Chrome directly..."
+    $installer = "$env:TEMP\chrome_installer.exe"
+    try {
+        if (-not (Get-VerifiedInstaller "https://dl.google.com/chrome/install/latest/chrome_installer.exe" $installer "Google LLC")) { return $false }
+        Start-Process $installer -ArgumentList "/silent","/install" -Wait -EA Stop
+        Start-Sleep 5
+        if ((Test-Path "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe") -or
+            (Test-Path "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe")) {
+            Log "  [+] Google Chrome (direct download)" "Green"; $script:Counters.Installed++
+            return $true
+        }
+        Log "  [!] Chrome installer ran, but chrome.exe was not found" "Yellow"
+    } catch {
+        Log "  [!] Chrome direct install failed: $($_.Exception.Message)" "Yellow"
+    } finally {
+        Remove-Item $installer -Force -EA 0
+    }
+    return $false
+}
+
+function Install-FirefoxDirect {
+    Log "  Downloading Firefox directly..."
+    $installer = "$env:TEMP\firefox_installer.exe"
+    try {
+        if (-not (Get-VerifiedInstaller "https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US" $installer "Mozilla Corporation")) { return $false }
+        Start-Process $installer -ArgumentList "/S" -Wait -EA Stop
+        Start-Sleep 5
+        if (Test-Path "${env:ProgramFiles}\Mozilla Firefox\firefox.exe") {
+            Log "  [+] Mozilla Firefox (direct download)" "Green"; $script:Counters.Installed++
+            return $true
+        }
+        Log "  [!] Firefox installer ran, but firefox.exe was not found" "Yellow"
+    } catch {
+        Log "  [!] Firefox direct install failed: $($_.Exception.Message)" "Yellow"
+    } finally {
+        Remove-Item $installer -Force -EA 0
+    }
+    return $false
+}
+
+function Install-LibreOfficeDirect {
+    Log "  Downloading LibreOffice directly..."
+    $installer = "$env:TEMP\libreoffice_installer.msi"
+    try {
+        # The download page links to .../dl/win-x86_64/<version>/<lang>/LibreOffice_<version>_Win_x86-64.msi (a donation
+        # page); the file itself is on download.documentfoundation.org under the same version and name.
+        $page = Invoke-WebRequest -Uri "https://www.libreoffice.org/download/download-libreoffice/" -UseBasicParsing -EA Stop
+        $link = ($page.Links | Where-Object { $_.href -match 'win[-_]x86[-_]64.*\.msi$' } | Select-Object -First 1).href
+        if (-not $link) { Log "  [!] No LibreOffice download link found" "Yellow"; return $false }
+        if ($link -match '/(?<v>\d+(\.\d+)+)/[^/]+/(?<f>LibreOffice_[\d.]+_Win_x86-64\.msi)$') {
+            $url = "https://download.documentfoundation.org/libreoffice/stable/$($Matches.v)/win/x86_64/$($Matches.f)"
+        } else { $url = $link }
+        if (-not (Get-VerifiedInstaller $url $installer "The Document Foundation")) { return $false }
+        $p = Start-Process msiexec -ArgumentList "/i","`"$installer`"","/qn","/norestart" -Wait -PassThru -EA Stop
+        if ($p.ExitCode -in 0, 3010) {
+            Log "  [+] LibreOffice (direct download)" "Green"; $script:Counters.Installed++
+            return $true
+        }
+        Log "  [!] LibreOffice installer exit code $($p.ExitCode)" "Yellow"
+    } catch {
+        Log "  [!] LibreOffice direct install failed: $($_.Exception.Message)" "Yellow"
+    } finally {
+        Remove-Item $installer -Force -EA 0
     }
     return $false
 }
@@ -617,18 +734,8 @@ function Invoke-InstallSoftware {
         return
     }
 
-    # Check winget
-    $hasWinget = Get-Command winget -EA 0
-    if (-not $hasWinget) {
-        Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -EA 0
-        Start-Sleep 5
-        $hasWinget = Get-Command winget -EA 0
-    }
-    if (-not $hasWinget) {
-        Log "  [!] winget unavailable - install manually:" "Yellow"
-        Log "      google.com/chrome | office.com | libreoffice.org | 7-zip.org"
-        return
-    }
+    # Initialize winget
+    $wingetOK = Initialize-Winget
 
     # ---- BROWSER CHOICE ----
     $browserChoice = "C"  # default for ALL mode = Chrome
@@ -645,15 +752,19 @@ function Invoke-InstallSoftware {
     switch ($browserChoice) {
         "C" {
             Log ""; Log "  Installing Google Chrome..."
-            if (Install-WingetPackage "Google.Chrome" "Google Chrome") {
-                Remove-EdgeBrowser
-            } else { Log "  [!] Chrome install failed" }
+            $ok = $false
+            if ($wingetOK) { $ok = Install-WingetPackage "Google.Chrome" "Google Chrome" }
+            if (-not $ok) { $ok = Install-ChromeDirect }
+            if ($ok) { Remove-EdgeBrowser }
+            else { Log "  [!] Chrome: install failed. Download: google.com/chrome" "Yellow" }
         }
         "F" {
             Log ""; Log "  Installing Firefox..."
-            if (Install-WingetPackage "Mozilla.Firefox" "Mozilla Firefox") {
-                Remove-EdgeBrowser
-            } else { Log "  [!] Firefox install failed" }
+            $ok = $false
+            if ($wingetOK) { $ok = Install-WingetPackage "Mozilla.Firefox" "Mozilla Firefox" }
+            if (-not $ok) { $ok = Install-FirefoxDirect }
+            if ($ok) { Remove-EdgeBrowser }
+            else { Log "  [!] Firefox: install failed. Download: mozilla.org" "Yellow" }
         }
         default { Log "  Keeping Microsoft Edge" }
     }
@@ -673,27 +784,37 @@ function Invoke-InstallSoftware {
     switch ($officeChoice) {
         "M" {
             Log ""; Log "  Installing Microsoft Office (Word, Excel, PowerPoint)..."
-            if (!(Install-WingetPackage "Microsoft.Office" "Microsoft Office (Word, Excel, PowerPoint)")) {
-                Log "  [!] MS Office failed — trying LibreOffice as fallback..."
-                if (!(Install-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice (free alternative)")) {
-                    Log "  [!] Download manually: office.com or libreoffice.org"
-                }
+            $ok = $false
+            if ($wingetOK) { $ok = Install-WingetPackage "Microsoft.Office" "Microsoft Office (Word, Excel, PowerPoint)" }
+            if (-not $ok) {
+                Log "  [!] MS Office needs a license — download from office.com" "Yellow"
+                Log "  Trying LibreOffice as free fallback..."
+                $ok = $false
+                if ($wingetOK) { $ok = Install-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice" }
+                if (-not $ok) { $ok = Install-LibreOfficeDirect }
+                if (-not $ok) { Log "  [!] Download manually: office.com or libreoffice.org" }
             }
         }
         "L" {
             Log ""; Log "  Installing LibreOffice..."
-            if (!(Install-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice")) {
-                Log "  [!] Download manually: libreoffice.org"
-            }
+            $ok = $false
+            if ($wingetOK) { $ok = Install-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice" }
+            if (-not $ok) { $ok = Install-LibreOfficeDirect }
+            if (-not $ok) { Log "  [!] Download manually: libreoffice.org" }
         }
         default { Log "  Skipping office suite" }
     }
 
     # ---- UTILITIES (always) ----
     Log ""
-    Install-WingetPackage "7zip.7zip"            "7-Zip" | Out-Null
-    Install-WingetPackage "SumatraPDF.SumatraPDF" "SumatraPDF" | Out-Null
-    Install-WingetPackage "Notepad++.Notepad++"   "Notepad++" | Out-Null
+    if ($wingetOK) {
+        Install-WingetPackage "7zip.7zip"            "7-Zip" | Out-Null
+        Install-WingetPackage "SumatraPDF.SumatraPDF" "SumatraPDF" | Out-Null
+        Install-WingetPackage "Notepad++.Notepad++"   "Notepad++" | Out-Null
+    } else {
+        Log "  [!] winget unavailable — install utilities manually:" "Yellow"
+        Log "      7-zip.org | sumatrapdfreader.org | notepad-plus-plus.org"
+    }
 }
 
 # ================================================================
