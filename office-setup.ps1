@@ -1,12 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    Office Laptop Setup v2.0 - Windows 11 Optimization
+    Office Laptop Setup v2.1 - Windows 11 Optimization
 .DESCRIPTION
     All-in-one Windows 11 cleanup and optimization for office workstations.
     Interactive menu or fully automatic mode.
 .PARAMETER Mode
     "menu" (default) - Interactive: choose what to run.
     "all"            - Automatic: run everything, no prompts.
+.PARAMETER OfficePlan
+    Which Microsoft 365 license you have: home (Personal/Family), business, enterprise.
+    "auto" (default): business if this PC is joined to a work account, otherwise home.
 .EXAMPLE
     .\office-setup.ps1              # Interactive
     .\office-setup.ps1 -Mode all    # Everything, automatic
@@ -14,7 +17,9 @@
 
 param(
     [ValidateSet("menu","all")]
-    [string]$Mode = "menu"
+    [string]$Mode = "menu",
+    [ValidateSet("auto","home","business","enterprise")]
+    [string]$OfficePlan = "auto"
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -22,6 +27,8 @@ $ErrorActionPreference = 'SilentlyContinue'
 $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'
 $script:LogPath = "$env:USERPROFILE\Desktop\PC-Report.txt"
 $script:Counters = @{ Removed = 0; Tweaked = 0; Disabled = 0; Installed = 0 }
+$script:Problems = @()
+$script:StateKey = "HKLM:\SOFTWARE\win11-office-prep"
 
 # ================================================================
 #  HELPERS
@@ -32,6 +39,12 @@ function Log([string]$Msg, [string]$Color = "Gray") {
     $Msg | Out-File $script:LogPath -Append -Encoding utf8
 }
 
+function Problem([string]$Msg) {
+    # Something that did not work: shown now and again in the summary
+    Log "  [!] $Msg" "Red"
+    $script:Problems += $Msg
+}
+
 function Phase([string]$Num, [string]$Title) {
     Log ""
     Log "[$Num] $Title" "Cyan"
@@ -39,19 +52,23 @@ function Phase([string]$Num, [string]$Title) {
 }
 
 function Reg([string]$Path, [string]$Name, $Value, [string]$Desc, [string]$RegType = "DWord") {
-    if (!(Test-Path $Path)) { New-Item $Path -Force -EA 0 | Out-Null }
-    Set-ItemProperty $Path -Name $Name -Value $Value -Type $RegType -EA 0
-    Log "  [-] $Desc"
-    $script:Counters.Tweaked++
+    try {
+        if (!(Test-Path $Path)) { New-Item $Path -Force -EA Stop | Out-Null }
+        Set-ItemProperty $Path -Name $Name -Value $Value -Type $RegType -EA Stop
+        Log "  [-] $Desc"
+        $script:Counters.Tweaked++
+    } catch { Log "  [i] Skipped, Windows does not allow it: $Desc" }
 }
 
 function DisableSvc([string]$Name, [string]$Desc) {
     $s = Get-Service $Name -EA 0
     if ($s) {
         Stop-Service $Name -Force -EA 0
-        Set-Service $Name -StartupType Disabled -EA 0
-        Log "  [-] Service: $Desc"
-        $script:Counters.Disabled++
+        try {
+            Set-Service $Name -StartupType Disabled -EA Stop
+            Log "  [-] Service: $Desc"
+            $script:Counters.Disabled++
+        } catch { Log "  [i] Skipped, Windows does not allow it: service $Desc" }
     }
 }
 
@@ -80,10 +97,18 @@ if (-not $isAdmin) {
 # ================================================================
 
 function Get-SystemReport {
+    # Did version 2.0 install LibreOffice only because Microsoft Office failed? Its report says so; remember it before
+    # the report is overwritten (see Remove-FallbackLibreOffice).
+    $oldReport = Get-Content $script:LogPath -Raw -EA 0
+    if ($oldReport -match '(?s)Trying LibreOffice as free fallback.*\[\+\] LibreOffice') {
+        if (!(Test-Path $script:StateKey)) { New-Item $script:StateKey -Force | Out-Null }
+        Set-ItemProperty $script:StateKey -Name LibreOfficeFallback -Value 1 -Type DWord
+    }
+
     $header = @"
 
 ===========================================================
-  OFFICE LAPTOP SETUP v2.0 - System Report
+  OFFICE LAPTOP SETUP v2.1 - System Report
   Date: $(Get-Date -Format "yyyy-MM-dd HH:mm")
 ===========================================================
 "@
@@ -110,11 +135,15 @@ function Get-SystemReport {
 
     # Detect unusual editions
     $flags = @()
-    if ($edition -match "Cloud|S$")       { $flags += "!! S MODE - Store apps only!" }
+    $sPolicy = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -Name SkuPolicyRequired -EA 0).SkuPolicyRequired
+    $insider = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\WindowsSelfHost\Applicability" -Name BranchName -EA 0).BranchName
+    if ($sPolicy -eq 1)                   { $flags += "!! S MODE - Store apps only!" }
+    if ($edition -match "Cloud")          { $flags += "!! Windows 11 SE / Cloud edition" }
     if ($edition -match "IoT")            { $flags += "!! IoT Edition" }
-    if ($edition -match "Education|SE$")  { $flags += "!! Education Edition" }
-    if ($edition -match "LTSC|LTSB")      { $flags += "!! LTSC - no Store" }
-    if ([int]$build -gt 26200)            { $flags += "!! Insider Preview / Dev channel" }
+    if ($edition -match "Education")      { $flags += "!! Education Edition" }
+    if ($edition -match "EnterpriseS")    { $flags += "!! LTSC - no Store" }
+    if ($edition -match "Eval")           { $flags += "!! Evaluation copy - it expires" }
+    if ($insider)                         { $flags += "!! Insider Preview ($insider)" }
     if ([int]$build -lt 22000)            { $flags += "!! NOT Windows 11 (build < 22000)" }
     if ($env:PROCESSOR_ARCHITECTURE -match "ARM") { $flags += "!! ARM processor" }
 
@@ -132,10 +161,10 @@ function Get-SystemReport {
         }
         Log "  License:   $lStatus"
         $desc = $lic.Description
-        if     ($desc -match "OEM")    { Log "  Channel:   OEM (pre-installed)" }
-        elseif ($desc -match "RETAIL") { Log "  Channel:   Retail" }
-        elseif ($desc -match "VOLUME") { Log "  Channel:   Volume (corporate)" }
-        elseif ($desc -match "KMS")    { Log "  Channel:   KMS (may be pirated!)" "Yellow" }
+        if     ($desc -match "OEM")       { Log "  Channel:   OEM (pre-installed)" }
+        elseif ($desc -match "RETAIL")    { Log "  Channel:   Retail" }
+        elseif ($desc -match "KMSCLIENT") { Log "  Channel:   KMS (normal on a company PC, suspicious on a privately bought used one)" "Yellow" }
+        elseif ($desc -match "VOLUME")    { Log "  Channel:   Volume (corporate)" }
     }
 
     Log "  Installed: $($os.InstallDate.ToString('yyyy-MM-dd'))"
@@ -397,16 +426,13 @@ function Invoke-UICleanup {
     # Snap suggestions
     Reg $adv "SnapAssist" 0 "Snap layout suggestions"
 
-    # Disable F1 Help key
-    $helpPane = "$env:SystemRoot\HelpPane.exe"
-    if (Test-Path $helpPane) {
-        try {
-            takeown /f $helpPane /a 2>$null | Out-Null
-            icacls $helpPane /grant Administrators:F 2>$null | Out-Null
-            Rename-Item $helpPane "$helpPane.disabled" -Force -EA Stop
-            Log "  [-] F1 Help key disabled"; $script:Counters.Tweaked++
-        } catch { Log "  [!] F1 Help: access denied (skipped)" }
+    # Disable F1 Help key (current user only, no system file is touched)
+    $f1 = "HKCU:\Software\Classes\TypeLib\{8cec5860-07a1-11d9-b15e-000d56bfe6ee}\1.0\0"
+    foreach ($arch in "win32","win64") {
+        New-Item "$f1\$arch" -Force -EA 0 | Out-Null
+        Set-ItemProperty "$f1\$arch" -Name "(Default)" -Value "" -EA 0
     }
+    Log "  [-] F1 Help key"; $script:Counters.Tweaked++
 
     # Accessibility shortcut triggers
     Set-ItemProperty "HKCU:\Control Panel\Accessibility\StickyKeys" -Name "Flags" -Value "506" -EA 0
@@ -514,6 +540,11 @@ function Invoke-Performance {
 function Invoke-OfficePower {
     Phase "5" "OFFICE POWER SETTINGS"
 
+    # Power plan first: the settings below go to the active plan
+    powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
+    if ($LASTEXITCODE -eq 0) { Log "  [+] High Performance power plan activated" }
+    else { Log "  [i] This laptop has no High Performance plan (normal on newer models): keeping the current one" }
+
     # AC: always on
     powercfg /change monitor-timeout-ac 15
     powercfg /change standby-timeout-ac 0
@@ -539,96 +570,150 @@ function Invoke-OfficePower {
     Log "  [+] Update hours: 7:00-20:00"
 
     Reg "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU" "NoAutoRebootWithLoggedOnUsers" 1 "Auto-restart after updates"
-
-    # High performance plan
-    powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        powercfg /duplicatescheme 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
-        powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
-    }
-    Log "  [+] High Performance power plan activated"
 }
 
 # ================================================================
 #  CATEGORY 6: INSTALL SOFTWARE
 # ================================================================
 
+function Test-EdgeInstalled {
+    foreach ($pf in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if ($pf -and (Test-Path "$pf\Microsoft\Edge\Application\msedge.exe")) { return $true }
+    }
+    return $false
+}
+
+function Get-EdgeUninstaller {
+    # Returns @{ Exe; Args } from the uninstall entry, or from the newest version folder, or $null
+    $entry = Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge" -EA 0
+    if ($entry.UninstallString -match '^\s*"([^"]+)"\s*(.*)$') {
+        $exe = $Matches[1]; $arguments = $Matches[2]
+        if (Test-Path $exe) { return @{ Exe = $exe; Args = $arguments } }
+    }
+    $setup = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\*\Installer\setup.exe" -EA 0 |
+             Sort-Object { try { [version]$_.Directory.Parent.Name } catch { [version]'0.0' } } -Descending |
+             Select-Object -First 1
+    if ($setup) { return @{ Exe = $setup.FullName; Args = "--uninstall --system-level" } }
+    return $null
+}
+
 function Remove-EdgeBrowser {
     Log ""
     Log "  Removing Microsoft Edge..."
 
-    # Block Edge reinstall via Windows Update
-    $euPath = "HKLM:\SOFTWARE\Microsoft\EdgeUpdate"
-    if (!(Test-Path $euPath)) { New-Item $euPath -Force | Out-Null }
-    Set-ItemProperty $euPath -Name "DoNotUpdateToEdgeWithChromium" -Value 1 -Type DWord -EA 0
+    # WebView2 (needed by Office and many other apps) is updated by these tasks. Version 2.0 of this script turned
+    # them off together with Edge: turn them back on. WebView2 itself is never removed.
+    Get-ScheduledTask -TaskName "MicrosoftEdgeUpdateTaskMachine*" -EA 0 | Enable-ScheduledTask -EA 0 | Out-Null
 
-    # Remove Edge-related startup entries
-    Remove-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "MicrosoftEdgeAutoLaunch*" -EA 0
-    Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "MicrosoftEdgeAutoLaunch*" -EA 0
+    if (-not (Test-EdgeInstalled)) { Log "  [+] Microsoft Edge is not installed" "Green"; return }
 
-    # Disable Edge scheduled tasks
-    Get-ScheduledTask -TaskPath "\Microsoft\EdgeUpdate*" -EA 0 | Disable-ScheduledTask -EA 0 | Out-Null
-    Get-ScheduledTask -TaskName "MicrosoftEdge*" -EA 0 | Disable-ScheduledTask -EA 0 | Out-Null
+    Get-Process msedge -EA 0 | Stop-Process -Force -EA 0
+    Start-Sleep 2
 
-    # Try winget uninstall
-    $null = winget uninstall "Microsoft Edge" --force --silent --accept-source-agreements 2>&1
-    if ($LASTEXITCODE -eq 0) {
-        Log "  [-] Microsoft Edge removed" "Green"; $script:Counters.Removed++
+    # The Edge uninstaller refuses to run (exit code 93) unless it finds this value and this file. Both are temporary.
+    # Same method as Win11Debloat (MIT): https://github.com/Raphire/Win11Debloat
+    $devKey  = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdateDev"
+    $stubDir = "$env:SystemRoot\SystemApps\Microsoft.MicrosoftEdge_8wekyb3d8bbwe"
+    $stub    = "$stubDir\MicrosoftEdge.exe"
+    $madeValue = $false; $madeDir = $false; $madeStub = $false
+    $code = "not started"
+    try {
+        if (!(Test-Path $devKey)) { New-Item $devKey -Force -EA Stop | Out-Null }
+        if ($null -eq (Get-ItemProperty $devKey -Name AllowUninstall -EA 0)) {
+            New-ItemProperty $devKey -Name AllowUninstall -Value "" -PropertyType String -EA Stop | Out-Null; $madeValue = $true
+        }
+        if (!(Test-Path $stubDir)) { New-Item $stubDir -ItemType Directory -EA Stop | Out-Null; $madeDir = $true }
+        if (!(Test-Path $stub))    { New-Item $stub -ItemType File -EA Stop | Out-Null; $madeStub = $true }
+
+        $u = Get-EdgeUninstaller
+        if ($u) {
+            $p = Start-Process $u.Exe -ArgumentList "$($u.Args) --force-uninstall" -PassThru -EA Stop
+            $null = $p.Handle      # without this, PowerShell 5.1 loses the exit code
+            if ($p.WaitForExit(300000)) { $code = $p.ExitCode } else { $code = "no answer in 5 minutes" }
+        } else { $code = "uninstaller not found" }
+
+        # The uninstaller can finish deleting files a little later
+        for ($i = 0; $i -lt 15 -and (Test-EdgeInstalled); $i++) { Start-Sleep 2 }
+    } catch {
+        $code = $_.Exception.Message
+    } finally {
+        if ($madeDir)      { Remove-Item $stubDir -Recurse -Force -Confirm:$false -EA 0 }
+        elseif ($madeStub) { Remove-Item $stub -Force -EA 0 }
+        if ($madeValue)    { Remove-ItemProperty $devKey -Name AllowUninstall -EA 0 }
+    }
+
+    if (Test-EdgeInstalled) {
+        if ($code -eq 29) { Problem "Edge: Windows needs a restart to finish removing it" }
+        else { Problem "Edge is STILL installed (uninstaller result: $code). Restart and run category 6 again" }
         return
     }
 
-    # Fallback: Edge's own setup.exe --uninstall
-    $edgeBase = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application"
-    if (Test-Path $edgeBase) {
-        $ver = (Get-ChildItem $edgeBase -Directory -EA 0 |
-                Where-Object { $_.Name -match '^\d+\.' } |
-                Sort-Object { try{[version]$_.Name}catch{[version]'0.0'} } -Descending |
-                Select-Object -First 1).Name
-        if ($ver) {
-            $setup = "$edgeBase\$ver\Installer\setup.exe"
-            if (Test-Path $setup) {
-                Start-Process $setup -ArgumentList "--uninstall","--system-level","--force-uninstall" -Wait -EA 0
-                Log "  [-] Microsoft Edge removed (setup.exe)" "Green"; $script:Counters.Removed++
-                return
-            }
-        }
-    }
+    Log "  [-] Microsoft Edge removed (checked: msedge.exe is gone)" "Green"; $script:Counters.Removed++
+    Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\EdgeUpdate" -Name "DoNotUpdateToEdgeWithChromium" -Value 1 -Type DWord -EA 0
 
-    Log "  [!] Could not fully remove Edge (may need manual removal)" "Yellow"
+    # Leftover shortcuts and autostart
+    foreach ($lnk in @(
+        "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Microsoft Edge.lnk"
+        "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\Microsoft Edge.lnk"
+        "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Microsoft Edge.lnk"
+        "$env:PUBLIC\Desktop\Microsoft Edge.lnk"
+        "$env:USERPROFILE\Desktop\Microsoft Edge.lnk"
+    )) { Remove-Item $lnk -Force -EA 0 }
+    Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "MicrosoftEdgeAutoLaunch*" -EA 0
+}
+
+function Test-Winget {
+    if (-not (Get-Command winget -EA 0)) { return $false }
+    $null = winget show --id 7zip.7zip -e --source winget --accept-source-agreements 2>&1
+    return ($LASTEXITCODE -eq 0)
 }
 
 function Initialize-Winget {
-    # Ensure winget is installed
-    $hasWinget = Get-Command winget -EA 0
-    if (-not $hasWinget) {
-        Log "  winget not found, installing..."
-        Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -EA 0
-        Start-Sleep 8
-        $hasWinget = Get-Command winget -EA 0
-    }
-    if (-not $hasWinget) { return $false }
+    if (Test-Winget) { return $true }
+    Log "  winget is not working yet, repairing it..."
 
-    # Reset and update sources (fixes "failed" on fresh Windows 11)
-    Log "  Initializing winget sources..."
-    $null = winget source reset --force 2>&1
-    $null = winget source update 2>&1
-    Start-Sleep 3
-    return $true
+    Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -EA 0
+    if (Get-Command winget -EA 0) {
+        $null = winget source reset --force 2>&1
+        $null = winget source update --name winget 2>&1
+        if (Test-Winget) { Log "  [+] winget repaired (sources reset)" "Green"; return $true }
+    }
+
+    # Newer App Installer and package list from Microsoft. Windows itself checks the signature of .msix packages.
+    $oldProgress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+    try {
+        foreach ($m in @(
+            @("https://aka.ms/getwinget", "$env:TEMP\winget.msixbundle"),
+            @("https://cdn.winget.microsoft.com/cache/source.msix", "$env:TEMP\winget-source.msix")
+        )) {
+            try {
+                Invoke-WebRequest -Uri $m[0] -OutFile $m[1] -UseBasicParsing -EA Stop
+                Add-AppxPackage -Path $m[1] -ForceApplicationShutdown -EA Stop
+            } catch { Log "  [i] $($m[0]): $($_.Exception.Message)" }
+            finally { Remove-Item $m[1] -Force -EA 0 }
+        }
+    } finally { $ProgressPreference = $oldProgress }
+    if (Test-Winget) { Log "  [+] winget repaired (updated)" "Green"; return $true }
+    return $false
 }
 
 function Install-WingetPackage([string]$Id, [string]$Name) {
-    $null = winget install --id $Id --accept-source-agreements --accept-package-agreements --silent 2>&1
-    if ($LASTEXITCODE -eq 0) {
-        Log "  [+] $Name" "Green"; $script:Counters.Installed++
-        return $true
+    # --source winget: without it, a problem with the Microsoft Store source makes every install fail
+    $code = 0
+    foreach ($try in 1..2) {
+        $null = winget install --id $Id -e --source winget --accept-source-agreements --accept-package-agreements --silent 2>&1
+        $code = $LASTEXITCODE
+        if ($code -in 0, -1978334967) {                    # 0x8A150109: installed, restart needed
+            Log "  [+] $Name" "Green"; $script:Counters.Installed++
+            return $true
+        }
+        if ($code -in -1978335189, -1978335135) {          # 0x8A15002B / 0x8A150061: already there
+            Log "  [+] $Name (already installed)" "Green"
+            return $true
+        }
+        Start-Sleep 2
     }
-    # Retry once (winget can fail on first try after source reset)
-    Start-Sleep 2
-    $null = winget install --id $Id --accept-source-agreements --accept-package-agreements --silent 2>&1
-    if ($LASTEXITCODE -eq 0) {
-        Log "  [+] $Name" "Green"; $script:Counters.Installed++
-        return $true
-    }
+    Log ("  [i] winget could not install {0} (code 0x{1:X8})" -f $Name, $code)
     return $false
 }
 
@@ -723,11 +808,88 @@ function Install-LibreOfficeDirect {
     return $false
 }
 
+function Get-WordPath {
+    foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        $exe = "$pf\Microsoft Office\root\Office16\WINWORD.EXE"
+        if ($pf -and (Test-Path $exe)) { return $exe }
+    }
+    return $null
+}
+
+function Resolve-OfficeProduct([string]$Plan) {
+    # The edition has to match the license, otherwise Office installs but does not activate
+    if ($Plan -eq "auto") {
+        $ds = (& dsregcmd /status 2>&1 | Out-String)
+        $Plan = if ($ds -match '(AzureAdJoined|WorkplaceJoined)\s*:\s*YES') { "business" } else { "home" }
+        Log "  License type detected: $Plan"
+    }
+    switch ($Plan) {
+        "business"   { return "O365BusinessRetail" }
+        "enterprise" { return "O365ProPlusRetail" }
+        default      { return "O365HomePremRetail" }
+    }
+}
+
+function Install-MicrosoftOffice([string]$Plan) {
+    # Microsoft's own Office Deployment Tool. Not winget: its Microsoft.Office package is always the enterprise
+    # edition, and it breaks every time Microsoft updates setup.exe (installer hash mismatch).
+    if (Get-WordPath) { Log "  [+] Microsoft Office (already installed)" "Green"; return $true }
+
+    $product = Resolve-OfficeProduct $Plan
+    $dir = "$env:TEMP\win11-office-prep"
+    $setup = "$dir\setup.exe"; $config = "$dir\office.xml"
+    try {
+        New-Item $dir -ItemType Directory -Force -EA Stop | Out-Null
+        if (-not (Get-VerifiedInstaller "https://officecdn.microsoft.com/pr/wsus/setup.exe" $setup "Microsoft Corporation")) { return $false }
+        @"
+<Configuration>
+  <Add Channel="Current">
+    <Product ID="$product">
+      <Language ID="MatchOS" Fallback="en-us" />
+      <ExcludeApp ID="Lync" />
+      <ExcludeApp ID="Groove" />
+      <ExcludeApp ID="Teams" />
+    </Product>
+  </Add>
+  <Updates Enabled="TRUE" />
+  <Display Level="None" AcceptEULA="TRUE" />
+</Configuration>
+"@ | Set-Content $config -Encoding UTF8 -EA Stop
+
+        Log "  Downloading and installing $product from Microsoft. This is a big download: do not close the window..."
+        $p = Start-Process $setup -ArgumentList "/configure `"$config`"" -Wait -PassThru -EA Stop
+        if (Get-WordPath) {
+            Log "  [+] Microsoft Office installed (checked: Word is there)" "Green"; $script:Counters.Installed++
+            return $true
+        }
+        Log "  [!] Office setup finished with code $($p.ExitCode), but Word is not there" "Yellow"
+    } catch {
+        Log "  [!] Office install failed: $($_.Exception.Message)" "Yellow"
+    } finally {
+        Remove-Item $dir -Recurse -Force -Confirm:$false -EA 0
+    }
+    return $false
+}
+
+function Remove-FallbackLibreOffice {
+    # Version 2.0 installed LibreOffice when Microsoft Office failed, without being asked. Only that copy is removed:
+    # the marker is set from the old report (see Get-SystemReport), never for a LibreOffice the user chose.
+    if (-not (Get-ItemProperty $script:StateKey -Name LibreOfficeFallback -EA 0)) { return }
+    $entries = @(Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*" -EA 0 |
+                 Where-Object { $_.DisplayName -like "LibreOffice *" -and $_.PSChildName -match '^\{[0-9A-Fa-f-]+\}$' })
+    foreach ($e in $entries) {
+        $p = Start-Process msiexec -ArgumentList "/x $($e.PSChildName) /qn /norestart" -Wait -PassThru
+        if ($p.ExitCode -in 0, 1605, 3010) { Log "  [-] $($e.DisplayName) removed (it was only a stand-in)" "Green"; $script:Counters.Removed++ }
+        else { Problem "LibreOffice could not be removed (code $($p.ExitCode))"; return }
+    }
+    Remove-ItemProperty $script:StateKey -Name LibreOfficeFallback -EA 0
+}
+
 function Invoke-InstallSoftware {
     Phase "6" "INSTALL SOFTWARE"
 
     $sMode = $false
-    try { $sMode = (Get-WindowsEdition -Online).Edition -match "Cloud" } catch {}
+    try { $sMode = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -Name SkuPolicyRequired -EA 0).SkuPolicyRequired -eq 1 } catch {}
     if ($sMode) {
         Log "  !! Windows S Mode - exit it first" "Red"
         Log "  Settings > System > Activation > Switch"
@@ -756,7 +918,7 @@ function Invoke-InstallSoftware {
             if ($wingetOK) { $ok = Install-WingetPackage "Google.Chrome" "Google Chrome" }
             if (-not $ok) { $ok = Install-ChromeDirect }
             if ($ok) { Remove-EdgeBrowser }
-            else { Log "  [!] Chrome: install failed. Download: google.com/chrome" "Yellow" }
+            else { Problem "Chrome could not be installed (Edge was kept)" }
         }
         "F" {
             Log ""; Log "  Installing Firefox..."
@@ -764,56 +926,45 @@ function Invoke-InstallSoftware {
             if ($wingetOK) { $ok = Install-WingetPackage "Mozilla.Firefox" "Mozilla Firefox" }
             if (-not $ok) { $ok = Install-FirefoxDirect }
             if ($ok) { Remove-EdgeBrowser }
-            else { Log "  [!] Firefox: install failed. Download: mozilla.org" "Yellow" }
+            else { Problem "Firefox could not be installed (Edge was kept)" }
         }
         default { Log "  Keeping Microsoft Edge" }
     }
 
     # ---- OFFICE CHOICE ----
-    $officeChoice = "M"  # default for ALL mode = MS Office
+    $officeChoice = "M"; $plan = $OfficePlan   # ALL mode = Microsoft 365
     if ($Mode -ne "all") {
         Write-Host ""
-        Write-Host "  Office Suite:" -ForegroundColor White
-        Write-Host "    [M] Microsoft Office" -ForegroundColor Cyan -NoNewline; Write-Host " (Word, Excel, PowerPoint — default)"
-        Write-Host "    [L] LibreOffice (free alternative)"
+        Write-Host "  Office Suite (Microsoft 365: pick the license you have):" -ForegroundColor White
+        Write-Host "    [M] Microsoft 365 Personal / Family" -ForegroundColor Cyan -NoNewline; Write-Host " (default)"
+        Write-Host "    [B] Microsoft 365 Business (work account)"
+        Write-Host "    [E] Microsoft 365 Enterprise (large company or school)"
+        Write-Host "    [L] LibreOffice (free)"
         Write-Host "    [S] Skip"
-        $officeChoice = (Read-Host "    Choice [M/L/S]").Trim().ToUpper()
+        $officeChoice = (Read-Host "    Choice [M/B/E/L/S]").Trim().ToUpper()
         if ($officeChoice -eq "") { $officeChoice = "M" }
+        switch ($officeChoice) { "M" { $plan = "home" } "B" { $plan = "business" } "E" { $plan = "enterprise" } }
     }
 
-    switch ($officeChoice) {
-        "M" {
-            Log ""; Log "  Installing Microsoft Office (Word, Excel, PowerPoint)..."
-            $ok = $false
-            if ($wingetOK) { $ok = Install-WingetPackage "Microsoft.Office" "Microsoft Office (Word, Excel, PowerPoint)" }
-            if (-not $ok) {
-                Log "  [!] MS Office needs a license — download from office.com" "Yellow"
-                Log "  Trying LibreOffice as free fallback..."
-                $ok = $false
-                if ($wingetOK) { $ok = Install-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice" }
-                if (-not $ok) { $ok = Install-LibreOfficeDirect }
-                if (-not $ok) { Log "  [!] Download manually: office.com or libreoffice.org" }
-            }
-        }
-        "L" {
-            Log ""; Log "  Installing LibreOffice..."
-            $ok = $false
-            if ($wingetOK) { $ok = Install-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice" }
-            if (-not $ok) { $ok = Install-LibreOfficeDirect }
-            if (-not $ok) { Log "  [!] Download manually: libreoffice.org" }
-        }
-        default { Log "  Skipping office suite" }
-    }
+    if ($officeChoice -in "M","B","E") {
+        Log ""; Log "  Installing Microsoft Office..."
+        if (Install-MicrosoftOffice $plan) { Remove-FallbackLibreOffice }
+        else { Problem "Microsoft Office could not be installed (nothing else was installed instead)" }
+    } elseif ($officeChoice -eq "L") {
+        Log ""; Log "  Installing LibreOffice..."
+        $ok = $false
+        if ($wingetOK) { $ok = Install-WingetPackage "TheDocumentFoundation.LibreOffice" "LibreOffice" }
+        if (-not $ok) { $ok = Install-LibreOfficeDirect }
+        if ($ok) { Remove-ItemProperty $script:StateKey -Name LibreOfficeFallback -EA 0 }   # chosen now: keep it
+        else { Problem "LibreOffice could not be installed" }
+    } else { Log "  Skipping office suite" }
 
     # ---- UTILITIES (always) ----
-    Log ""
-    if ($wingetOK) {
-        Install-WingetPackage "7zip.7zip"            "7-Zip" | Out-Null
-        Install-WingetPackage "SumatraPDF.SumatraPDF" "SumatraPDF" | Out-Null
-        Install-WingetPackage "Notepad++.Notepad++"   "Notepad++" | Out-Null
-    } else {
-        Log "  [!] winget unavailable — install utilities manually:" "Yellow"
-        Log "      7-zip.org | sumatrapdfreader.org | notepad-plus-plus.org"
+    Log ""; Log "  Installing utilities..."
+    foreach ($t in @(
+        @("7zip.7zip", "7-Zip"), @("SumatraPDF.SumatraPDF", "SumatraPDF"), @("Notepad++.Notepad++", "Notepad++")
+    )) {
+        if (-not ($wingetOK -and (Install-WingetPackage $t[0] $t[1]))) { Problem "$($t[1]) could not be installed (winget)" }
     }
 }
 
@@ -824,36 +975,48 @@ function Invoke-InstallSoftware {
 function Invoke-HealthCheck {
     Phase "7" "SYSTEM HEALTH CHECK"
 
-    # DISM (the restore point is made before any category runs: New-SafetyRestorePoint)
-    Log "  DISM image check..."
-    $dism = & DISM /Online /Cleanup-Image /ScanHealth 2>&1 | Out-String
-    if ($dism -match "No component store corruption") { Log "  [+] DISM: OK" "Green" }
-    elseif ($dism -match "corruption") {
-        Log "  [!] DISM: corruption found, repairing..."
-        $null = & DISM /Online /Cleanup-Image /RestoreHealth 2>&1
-        Log "  [+] DISM: repaired"
-    } else { Log "  DISM: done" }
+    # None of these checks reads the tools' screen text: it is translated, so on a German or Russian Windows
+    # version 2.0 could not understand it and reported "possible issues" on a healthy disk.
 
-    # SFC
-    Log ""; Log "  SFC scan..."
-    $sfc = & sfc /scannow 2>&1 | Out-String
-    if ($sfc -match "did not find any integrity") { Log "  [+] SFC: OK" "Green" }
-    elseif ($sfc -match "successfully repaired")  { Log "  [+] SFC: repaired" "Green" }
-    elseif ($sfc -match "found corrupt")          { Log "  [!] SFC: could not repair all" "Red" }
-    else { Log "  SFC: done" }
+    # Windows image (same check as DISM /ScanHealth)
+    Log "  Windows image check (DISM)..."
+    try {
+        $state = "$((Repair-WindowsImage -Online -ScanHealth -EA Stop).ImageHealthState)"
+        if ($state -eq "Repairable") {
+            Log "  [i] Damage found, repairing..."
+            $state = "$((Repair-WindowsImage -Online -RestoreHealth -EA Stop).ImageHealthState)"
+        }
+        if ($state -eq "Healthy") { Log "  [+] Windows image: OK" "Green" }
+        else { Problem "Windows image is damaged ($state)" }
+    } catch { Log "  [i] Windows image could not be checked: $($_.Exception.Message)" }
 
-    # CHKDSK read-only
-    Log ""; Log "  CHKDSK..."
-    $chk = & chkdsk C: 2>&1 | Out-String
-    if ($chk -match "found no problems|no further action") { Log "  [+] CHKDSK: OK" "Green" }
-    else { Log "  [!] CHKDSK: possible issues (run chkdsk C: /F)" "Yellow" }
+    # System files. SFC writes its findings to CBS.log, always in English
+    Log ""; Log "  System files check (SFC)..."
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $started = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss", $inv)
+    $null = & sfc /scannow 2>&1
+    $sr = @(Select-String -Path "$env:SystemRoot\Logs\CBS\CBS.log" -Pattern "[SR]" -SimpleMatch -EA 0 |
+            ForEach-Object { $_.Line } |
+            Where-Object { $_.Length -gt 19 -and [string]::CompareOrdinal($_.Substring(0,19), $started) -ge 0 })
+    if ($sr -match "Cannot repair member file")                   { Problem "SFC found damaged system files it could not repair" }
+    elseif ($sr -match "Repairing corrupted file|Repaired file")  { Log "  [+] System files: damage found and repaired" "Green" }
+    elseif ($sr -match "Verify complete")                         { Log "  [+] System files: OK" "Green" }
+    else { Log "  [i] SFC ran, but its result could not be read (see C:\Windows\Logs\CBS\CBS.log)" }
+
+    # File system (online scan, repairs nothing)
+    Log ""; Log "  Disk C: file system check..."
+    try {
+        $vol = "$(Repair-Volume -DriveLetter C -Scan -EA Stop)"
+        if ($vol -eq "NoErrorsFound") { Log "  [+] File system: OK" "Green" }
+        else { Problem "File system on C: has errors ($vol). To repair at the next restart: chkdsk C: /F" }
+    } catch { Log "  [i] File system could not be checked: $($_.Exception.Message)" }
 
     # Defender
     Log ""
     try {
         $def = Get-MpComputerStatus -EA Stop
         if ($def.AntivirusEnabled) { Log "  [+] Defender: active" "Green" }
-        else { Log "  [!] Defender: DISABLED" "Red" }
+        else { Problem "Windows Defender is off (normal only if you use another antivirus)" }
     } catch { Log "  [!] Defender status unknown" }
 }
 
@@ -920,7 +1083,7 @@ function Show-Menu {
     Write-Host "  [7] System Health Check    " -NoNewline; Write-Host "DISM, SFC, CHKDSK, Defender"
     Write-Host "  [8] Security Hardening     " -NoNewline; Write-Host "RDP off, SMB1 off, firewall"
     Write-Host ""
-    Write-Host "  [A] ALL  " -NoNewline -ForegroundColor Green; Write-Host "Run everything automatically"
+    Write-Host "  [A] ALL  " -NoNewline -ForegroundColor Green; Write-Host "Everything, no more questions (Chrome + Microsoft 365, removes Edge)"
     Write-Host "  [Q] QUIT" -ForegroundColor DarkGray
     Write-Host ""
     return (Read-Host "  Choice").Trim().ToUpper()
@@ -953,6 +1116,8 @@ if ($Mode -eq "all") {
     if ($selected.Count -eq 0) {
         Write-Host "  Goodbye!" -ForegroundColor Yellow; exit 0
     }
+    # ALL in the menu means the same as "run.bat all": no more questions
+    if ($choice -in "A","ALL") { $Mode = "all"; Log "  Mode: ALL (automatic)" "Green" }
 }
 
 # A restore point before anything changes. In the menu, no restore point means a question; in ALL mode a red warning.
@@ -990,7 +1155,9 @@ $freeGB  = [math]::Round($spaceAfter / 1GB, 1)
 
 Log ""
 Log "==========================================================" "Cyan"
-Log "  COMPLETE" "Green"
+if ($script:Problems.Count) { Log "  DONE, but $($script:Problems.Count) thing(s) did not work:" "Yellow" }
+else { Log "  COMPLETE" "Green" }
+foreach ($x in $script:Problems) { Log "   - $x" "Red" }
 Log "==========================================================" "Cyan"
 Log "  Apps removed:    $($script:Counters.Removed)"
 Log "  Tweaks applied:  $($script:Counters.Tweaked)"
@@ -1002,6 +1169,10 @@ Log ""
 Log "  Report saved: Desktop\PC-Report.txt"
 if (Test-Path "$env:USERPROFILE\Desktop\battery-report.html") {
     Log "  Battery:    Desktop\battery-report.html"
+}
+if ($selected -contains 6 -and (Get-WordPath)) {
+    Log ""
+    Log "  Office: open Word and sign in once with the account that has your license." "White"
 }
 Log ""
 Log "  >>> RESTART YOUR COMPUTER <<<" "Yellow"
